@@ -34,7 +34,7 @@ class UnpaintCountry(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
     async def unpaint_country_command(self, interaction: discord.Interaction, region: str):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         
         # Check if region is valid
         if region not in self.get_available_regions():

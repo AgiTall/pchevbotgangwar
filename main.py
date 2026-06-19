@@ -30,7 +30,10 @@ class TerritoryBot(commands.Bot):
             "commands.unpaint_country",
             "commands.conflict_country",
             "commands.send_map_message",
-            "commands.clear_map"
+            "commands.clear_map",
+            "commands.rename_band",
+            "commands.band_list",
+            "commands.recolor_band"
         ]
         
         for cog in cogs:

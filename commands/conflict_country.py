@@ -35,7 +35,7 @@ class ConflictCountry(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
     async def conflict_country_command(self, interaction: discord.Interaction, attack: str, defend: str, region: str):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         
         # Check if attacking band exists
         attacker = await get_band(interaction.guild_id, attack)

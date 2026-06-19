@@ -2,12 +2,21 @@ import os
 import io
 import asyncio
 import logging
+import colorsys
 from functools import partial
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops, ImageEnhance
 from services.band_service import get_all_bands
 from services.region_service import get_all_regions
 
 logger = logging.getLogger(__name__)
+
+def _desaturate_rgba(r, g, b, a, factor=0.7):
+    """Mute the color to fit the premium RDR2 style."""
+    h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    s *= factor
+    l = min(l, 0.6) # Prevent it from being too bright
+    r_new, g_new, b_new = colorsys.hls_to_rgb(h, l, s)
+    return (int(r_new * 255), int(g_new * 255), int(b_new * 255), a)
 
 ENABLE_LABELS = True
 MAP_PATH = "assets/map.png"
@@ -99,6 +108,11 @@ def _get_base_map() -> "Image.Image":
                 logger.info("Base map resized: %s → %s", raw.size, _base_map_cache.size)
             else:
                 _base_map_cache = raw
+                
+            # Dim and desaturate the base map
+            _base_map_cache = ImageEnhance.Color(_base_map_cache).enhance(0.8)
+            _base_map_cache = ImageEnhance.Brightness(_base_map_cache).enhance(0.7)
+            
         _base_map_mtime = mtime
         # Invalidate dependent caches when base map changes
         _region_cache.clear()
@@ -136,7 +150,41 @@ def _get_region_data(region_id: str, region_path: str, target_size: tuple) -> "d
     alpha = img.split()[3]
     bbox = img.getbbox()
 
-    data = {"alpha": alpha, "bbox": bbox}
+    alpha_cropped = None
+    centroid = None
+    if bbox:
+        alpha_cropped = alpha.crop(bbox)
+        
+        # Calculate center of mass (centroid) of the alpha mask
+        w, h = alpha_cropped.size
+        data_bytes = alpha_cropped.tobytes()
+        sx = 0
+        sy = 0
+        c = 0
+        for i, val in enumerate(data_bytes):
+            if val > 128:
+                sx += i % w
+                sy += i // w
+                c += 1
+        if c > 0:
+            centroid = (bbox[0] + sx // c, bbox[1] + sy // c)
+        else:
+            centroid = ((bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2)
+
+        # Create border mask (11 filter gives 5px stroke)
+        eroded_alpha = alpha_cropped.filter(ImageFilter.MinFilter(11))
+        border_alpha = ImageChops.subtract(alpha_cropped, eroded_alpha)
+        
+        # Create feathered mask (soften the whole mask)
+        feathered_alpha = alpha_cropped.filter(ImageFilter.GaussianBlur(3))
+
+    data = {
+        "alpha": alpha_cropped,
+        "border_alpha": border_alpha,
+        "feathered_alpha": feathered_alpha,
+        "bbox": bbox,
+        "centroid": centroid
+    }
     _region_cache[region_id] = data
     logger.info("Cached region: %s", region_id)
     return data
@@ -156,8 +204,9 @@ def _render_map_sync(bands_dict: dict, region_dict: dict) -> io.BytesIO:
     # ── 1. Get cached base map (copy so we can draw on it) ────────────────────
     base_map = _get_base_map()
     target_size = base_map.size
-    transparent = _get_transparent(target_size)
     draw = ImageDraw.Draw(base_map)
+    placed_text_bboxes = []  # To keep track of placed labels and avoid overlap
+    labels_to_draw = []
 
     # ── 2. Process regions ────────────────────────────────────────────────────
     if not os.path.exists(REGIONS_DIR):
@@ -174,93 +223,190 @@ def _render_map_sync(bands_dict: dict, region_dict: dict) -> io.BytesIO:
             if region_data is None:
                 continue
 
-            alpha = region_data["alpha"]
+            alpha_cropped = region_data["alpha"]
             bbox  = region_data["bbox"]
+
+            if bbox is None or alpha_cropped is None:
+                continue
+
+            reg_w = bbox[2] - bbox[0]
+            reg_h = bbox[3] - bbox[1]
+            region_size = (reg_w, reg_h)
 
             reg = region_dict.get(region_id)
 
             # Colour & label
+            pattern_image = None
+            border_image = None
+            
+            border_alpha = region_data.get("border_alpha")
+            feathered_alpha = region_data.get("feathered_alpha")
+            
+            text_color = (255, 255, 255, 255)
+            halo_color = (0, 0, 0, 255)
+            
             if reg and reg.conflict_attacker_id and reg.conflict_defender_id:
                 att_band = bands_dict.get(reg.conflict_attacker_id)
                 def_band = bands_dict.get(reg.conflict_defender_id)
                 
                 if att_band and def_band:
-                    c1 = hex_to_rgba(att_band.color, int(255 * 0.5))
-                    c2 = hex_to_rgba(def_band.color, int(255 * 0.5))
-                    label_text = f"Конфликт\n{att_band.name} Vs. {def_band.name}"
+                    c1_raw = hex_to_rgba(att_band.color, 255)
+                    c2_raw = hex_to_rgba(def_band.color, 255)
                     
-                    if bbox:
-                        reg_w = bbox[2] - bbox[0]
-                        reg_h = bbox[3] - bbox[1]
-                        import math
-                        D = int(math.hypot(reg_w, reg_h)) + 40
-                        pattern = Image.new("RGBA", (D, D), c1)
-                        p_draw = ImageDraw.Draw(pattern)
-                        stripe_width = 15
-                        for px in range(0, D, stripe_width * 2):
-                            p_draw.rectangle([px, 0, px + stripe_width - 1, D], fill=c2)
-                        
-                        pattern = pattern.rotate(30, resample=Image.NEAREST, expand=False)
-                        left = (D - reg_w) // 2
-                        top = (D - reg_h) // 2
-                        cropped_pattern = pattern.crop((left, top, left + reg_w, top + reg_h))
-                        
-                        color_layer = Image.new("RGBA", target_size, (0, 0, 0, 0))
-                        color_layer.paste(cropped_pattern, (bbox[0], bbox[1]))
-                    else:
-                        color_layer = Image.new("RGBA", target_size, c1)
+                    c1 = _desaturate_rgba(c1_raw[0], c1_raw[1], c1_raw[2], int(255 * 0.6))
+                    c2 = _desaturate_rgba(c2_raw[0], c2_raw[1], c2_raw[2], int(255 * 0.6))
+                    
+                    label_text = f"{region_id}\nКонфликт\n{att_band.name} Vs. {def_band.name}"
+                    
+                    import math
+                    D = int(math.hypot(reg_w, reg_h)) + 40
+                    pattern = Image.new("RGBA", (D, D), c1)
+                    p_draw = ImageDraw.Draw(pattern)
+                    stripe_width = 15
+                    for px in range(0, D, stripe_width * 2):
+                        p_draw.rectangle([px, 0, px + stripe_width - 1, D], fill=c2)
+                    
+                    pattern = pattern.rotate(30, resample=Image.NEAREST, expand=False)
+                    left = (D - reg_w) // 2
+                    top = (D - reg_h) // 2
+                    pattern_image = pattern.crop((left, top, left + reg_w, top + reg_h))
+                    
+                    border_color = (30, 30, 30, 180)
+                    border_image = Image.new("RGBA", region_size, border_color)
                 else:
-                    color = hex_to_rgba("#808080", int(255 * 0.3))
-                    color_layer = Image.new("RGBA", target_size, color)
+                    border_color = (50, 50, 50, 150)
+                    border_image = Image.new("RGBA", region_size, border_color)
+                    pattern_image = Image.new("RGBA", region_size, (255, 255, 255, 10))
                     label_text = region_id if ENABLE_LABELS else None
+                    text_color = (220, 220, 220, 255)
+                    halo_color = (30, 30, 30, 255)
 
             elif reg and reg.owner_band_id and reg.owner_band_id in bands_dict:
                 band = bands_dict[reg.owner_band_id]
-                color = hex_to_rgba(band.color, int(255 * 0.5))   # 50 % opacity
-                color_layer = Image.new("RGBA", target_size, color)
+                c_raw = hex_to_rgba(band.color, 255)
+                color = _desaturate_rgba(c_raw[0], c_raw[1], c_raw[2], int(255 * 0.8)) # 80% opacity
+                pattern_image = Image.new("RGBA", region_size, color)
+                
+                border_color = (20, 20, 20, 200)
+                border_image = Image.new("RGBA", region_size, border_color)
+                
                 label_text = f"{region_id}\nПринадлежит: {band.name}"
             else:
-                color = hex_to_rgba("#808080", int(255 * 0.3))    # 30 % grey for neutral
-                color_layer = Image.new("RGBA", target_size, color)
+                border_color = (50, 50, 50, 150)
+                border_image = Image.new("RGBA", region_size, border_color)
+                pattern_image = Image.new("RGBA", region_size, (255, 255, 255, 10)) # faint tint
                 label_text = region_id if ENABLE_LABELS else None
+                text_color = (220, 220, 220, 255)
+                halo_color = (30, 30, 30, 255)
 
-            # Apply colour mask using the cached alpha channel
-            colored_region = Image.composite(color_layer, transparent, alpha)
-            base_map = Image.alpha_composite(base_map, colored_region)
-            # Re-bind draw to the new composite image
-            draw = ImageDraw.Draw(base_map)
+            base_crop = base_map.crop((bbox[0], bbox[1], bbox[2], bbox[3]))
+            transparent_crop = Image.new("RGBA", region_size, (0, 0, 0, 0))
+            
+            # Apply feathered fill
+            if pattern_image and feathered_alpha:
+                colored_region = Image.composite(pattern_image, transparent_crop, feathered_alpha)
+                base_crop = Image.alpha_composite(base_crop, colored_region)
+                
+            # Apply border
+            if border_image and border_alpha:
+                border_region = Image.composite(border_image, transparent_crop, border_alpha)
+                base_crop = Image.alpha_composite(base_crop, border_region)
 
-            # ── 3. Draw label ─────────────────────────────────────────────────
+            base_map.paste(base_crop, (bbox[0], bbox[1]))
+
+            # Save label info for second pass to ensure text is always on top
             if ENABLE_LABELS and label_text and bbox:
-                reg_w = bbox[2] - bbox[0]
-                reg_h = bbox[3] - bbox[1]
+                labels_to_draw.append({
+                    "label_text": label_text,
+                    "bbox": bbox,
+                    "region_data": region_data,
+                    "text_color": text_color,
+                    "halo_color": halo_color
+                })
 
-                # Skip tiny regions
-                if reg_w < 40 or reg_h < 40:
-                    continue
+        # ── 3. Draw all labels (Pass 2) ───────────────────────────────────────
+        for label_info in labels_to_draw:
+            label_text = label_info["label_text"]
+            bbox = label_info["bbox"]
+            region_data = label_info["region_data"]
+            text_color = label_info["text_color"]
+            halo_color = label_info["halo_color"]
 
+            reg_w = bbox[2] - bbox[0]
+            reg_h = bbox[3] - bbox[1]
+
+            # Skip tiny regions
+            if reg_w < 40 or reg_h < 40:
+                continue
+
+            if "centroid" in region_data and region_data["centroid"]:
+                cx, cy = region_data["centroid"]
+            else:
                 cx = (bbox[0] + bbox[2]) // 2
                 cy = (bbox[1] + bbox[3]) // 2
 
-                font = _auto_font(draw, label_text, int(reg_w * 0.85), int(reg_h * 0.6))
+            font = _auto_font(draw, label_text, int(reg_w * 0.85), int(reg_h * 0.6))
 
-                tb = draw.multiline_textbbox((0, 0), label_text, font=font, align="center")
-                tx = cx - (tb[2] - tb[0]) // 2
-                ty = cy - (tb[3] - tb[1]) // 2
+            tb = draw.multiline_textbbox((0, 0), label_text, font=font, align="center")
+            text_w = tb[2] - tb[0]
+            text_h = tb[3] - tb[1]
 
-                # Black outline (8 directions)
-                for dx in (-1, 0, 1):
-                    for dy in (-1, 0, 1):
-                        if dx or dy:
-                            draw.multiline_text(
-                                (tx + dx, ty + dy), label_text,
-                                font=font, fill=(0, 0, 0, 255), align="center"
-                            )
-                # White fill
-                draw.multiline_text(
-                    (tx, ty), label_text,
-                    font=font, fill=(255, 255, 255, 255), align="center"
+            # --- Spiral search to prevent text overlaps ---
+            padding = 5
+            dx, dy = 0, 1
+            segment_length = 1
+            segment_passed = 0
+            step = 10
+            cx_try, cy_try = cx, cy
+
+            for _ in range(200):
+                current_box = (
+                    cx_try - text_w // 2 - padding,
+                    cy_try - text_h // 2 - padding,
+                    cx_try + text_w // 2 + padding,
+                    cy_try + text_h // 2 + padding
                 )
+                overlap = False
+                for pbox in placed_text_bboxes:
+                    if not (current_box[2] <= pbox[0] or current_box[0] >= pbox[2] or 
+                            current_box[3] <= pbox[1] or current_box[1] >= pbox[3]):
+                        overlap = True
+                        break
+                if not overlap:
+                    break
+                
+                cx_try += dx * step
+                cy_try += dy * step
+                segment_passed += 1
+                if segment_passed == segment_length:
+                    segment_passed = 0
+                    dx, dy = -dy, dx  # Turn right
+                    if dy == 0:
+                        segment_length += 1
+
+            placed_text_bboxes.append((
+                cx_try - text_w // 2,
+                cy_try - text_h // 2,
+                cx_try + text_w // 2,
+                cy_try + text_h // 2
+            ))
+
+            tx = cx_try - text_w // 2 - tb[0]
+            ty = cy_try - text_h // 2 - tb[1]
+
+            # Black outline (8 directions)
+            for odx in (-1, 0, 1):
+                for ody in (-1, 0, 1):
+                    if odx or ody:
+                        draw.multiline_text(
+                            (tx + odx, ty + ody), label_text,
+                            font=font, fill=halo_color, align="center"
+                        )
+            # White fill
+            draw.multiline_text(
+                (tx, ty), label_text,
+                font=font, fill=text_color, align="center"
+            )
 
     # ── 4. Encode to PNG in memory ────────────────────────────────────────────
     output = io.BytesIO()

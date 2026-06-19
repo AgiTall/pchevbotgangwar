@@ -22,6 +22,20 @@ async def delete_band(guild_id: int, band_id: str) -> bool:
         await db.commit()
         return cursor.rowcount > 0
 
+async def rename_band(guild_id: int, band_id: str, new_name: str) -> bool:
+    """Rename a band in a guild."""
+    async with get_db_connection() as db:
+        cursor = await db.execute("UPDATE bands SET name = ? WHERE guild_id = ? AND id = ?", (new_name, guild_id, band_id))
+        await db.commit()
+        return cursor.rowcount > 0
+
+async def recolor_band(guild_id: int, band_id: str, new_color: str) -> bool:
+    """Change the color of a band in a guild."""
+    async with get_db_connection() as db:
+        cursor = await db.execute("UPDATE bands SET color = ? WHERE guild_id = ? AND id = ?", (new_color, guild_id, band_id))
+        await db.commit()
+        return cursor.rowcount > 0
+
 async def get_band(guild_id: int, band_id: str) -> Optional[Band]:
     """Get a band by ID in a guild."""
     async with get_db_connection() as db:

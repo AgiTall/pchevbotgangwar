@@ -35,7 +35,7 @@ class PaintCountry(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
     async def paint_country_command(self, interaction: discord.Interaction, band_id: str, region: str):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         
         # Check if band exists
         band = await get_band(interaction.guild_id, band_id)
